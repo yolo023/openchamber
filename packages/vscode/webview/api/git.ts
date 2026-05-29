@@ -215,6 +215,14 @@ export const createVSCodeGitAPI = (): GitAPI => ({
     });
   },
 
+  pushRebasedBranch: async (directory: string, options?: { remote?: string; branch?: string }): Promise<GitPushResult> => {
+    return sendBridgeMessage<GitPushResult>('api:git/push-rebased', {
+      directory,
+      remote: options?.remote,
+      branch: options?.branch,
+    });
+  },
+
   gitPull: async (directory: string, options?: { remote?: string; branch?: string; rebase?: boolean }): Promise<GitPullResult> => {
     return sendBridgeMessage<GitPullResult>('api:git/pull', {
       directory,

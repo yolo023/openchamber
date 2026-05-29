@@ -574,6 +574,22 @@ export async function gitPush(
   return response.json();
 }
 
+export async function pushRebasedBranch(
+  directory: string,
+  options: { remote?: string; branch?: string } = {}
+): Promise<GitPushResult> {
+  const response = await fetch(buildUrl(`${API_BASE}/push-rebased`, directory), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(options),
+  });
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({ error: response.statusText }));
+    throw new Error(error.error || 'Failed to push rebased branch');
+  }
+  return response.json();
+}
+
 export async function gitPull(
   directory: string,
   options: GitPullOptions = {}

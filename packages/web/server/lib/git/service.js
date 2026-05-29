@@ -710,6 +710,132 @@ const normalizeUpstreamTarget = (remote, branch) => {
   };
 };
 
+const REBASE_PUSH_CONFIG_KEYS = {
+  remote: 'openchamber.rebasePush.remote',
+  branch: 'openchamber.rebasePush.branch',
+  oldRemoteSha: 'openchamber.rebasePush.oldRemoteSha',
+  head: 'openchamber.rebasePush.head',
+  tracking: 'openchamber.rebasePush.tracking',
+  createdAt: 'openchamber.rebasePush.createdAt',
+};
+
+const isSafeRemoteName = (value) => /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(String(value || '').trim());
+
+const assertSafeRemoteName = (remote) => {
+  if (!isSafeRemoteName(remote)) {
+    throw new Error(`Invalid remote name: ${remote || '(empty)'}`);
+  }
+};
+
+const assertSafeBranchName = async (cwd, branch) => {
+  const branchName = cleanBranchName(String(branch || '').trim());
+  if (!branchName || branchName.startsWith('-')) {
+    throw new Error(`Invalid branch name: ${branch || '(empty)'}`);
+  }
+  const result = await runGitCommand(cwd, ['check-ref-format', '--branch', branchName]);
+  if (!result.success) {
+    throw new Error(`Invalid branch name: ${branchName}`);
+  }
+  return branchName;
+};
+
+const parseTrackingTarget = (tracking) => {
+  const value = String(tracking || '').trim();
+  const separator = value.indexOf('/');
+  if (separator <= 0 || separator === value.length - 1) {
+    return null;
+  }
+  return {
+    remote: value.slice(0, separator),
+    branch: value.slice(separator + 1),
+  };
+};
+
+const getCurrentHeadSha = async (git) => git
+  .raw(['rev-parse', 'HEAD'])
+  .then((value) => String(value || '').trim())
+  .catch(() => '');
+
+const getRemoteHeadSha = async (git, remote, branch) => git
+  .raw(['rev-parse', '--verify', `refs/remotes/${remote}/${branch}`])
+  .then((value) => String(value || '').trim())
+  .catch(() => '');
+
+const getLocalConfigValue = async (git, key) => git
+  .getConfig(key, 'local')
+  .then((result) => String(result?.value || '').trim())
+  .catch(() => '');
+
+const setLocalConfigValue = async (git, key, value) => {
+  await git.addConfig(key, String(value || ''), false, 'local');
+};
+
+const getRebasePushMarker = async (git, currentBranch = '') => {
+  const [remote, branch, oldRemoteSha, head, tracking, createdAt] = await Promise.all([
+    getLocalConfigValue(git, REBASE_PUSH_CONFIG_KEYS.remote),
+    getLocalConfigValue(git, REBASE_PUSH_CONFIG_KEYS.branch),
+    getLocalConfigValue(git, REBASE_PUSH_CONFIG_KEYS.oldRemoteSha),
+    getLocalConfigValue(git, REBASE_PUSH_CONFIG_KEYS.head),
+    getLocalConfigValue(git, REBASE_PUSH_CONFIG_KEYS.tracking),
+    getLocalConfigValue(git, REBASE_PUSH_CONFIG_KEYS.createdAt),
+  ]);
+  if (!remote || !branch) {
+    return null;
+  }
+  if (currentBranch && branch !== currentBranch) {
+    return null;
+  }
+  return {
+    remote,
+    branch,
+    oldRemoteSha: oldRemoteSha || null,
+    head: head || null,
+    tracking: tracking || `${remote}/${branch}`,
+    createdAt: createdAt || null,
+  };
+};
+
+const clearRebasePushMarker = async (git) => {
+  await Promise.all(Object.values(REBASE_PUSH_CONFIG_KEYS).map((key) => git.raw(['config', '--local', '--unset', key]).catch(() => '')));
+};
+
+const setRebasePushMarker = async (git, marker) => {
+  await setLocalConfigValue(git, REBASE_PUSH_CONFIG_KEYS.remote, marker.remote);
+  await setLocalConfigValue(git, REBASE_PUSH_CONFIG_KEYS.branch, marker.branch);
+  await setLocalConfigValue(git, REBASE_PUSH_CONFIG_KEYS.oldRemoteSha, marker.oldRemoteSha || '');
+  await setLocalConfigValue(git, REBASE_PUSH_CONFIG_KEYS.head, marker.head || '');
+  await setLocalConfigValue(git, REBASE_PUSH_CONFIG_KEYS.tracking, marker.tracking || `${marker.remote}/${marker.branch}`);
+  await setLocalConfigValue(git, REBASE_PUSH_CONFIG_KEYS.createdAt, marker.createdAt || String(Date.now()));
+};
+
+const captureRebasePushMarker = async (git) => {
+  const status = await git.status();
+  const currentBranch = status.current || '';
+  const tracking = status.tracking || '';
+  const parsed = parseTrackingTarget(tracking);
+  if (!currentBranch || !parsed) {
+    return null;
+  }
+  const oldRemoteSha = await getRemoteHeadSha(git, parsed.remote, parsed.branch);
+  const head = await getCurrentHeadSha(git);
+  return {
+    remote: parsed.remote,
+    branch: parsed.branch,
+    oldRemoteSha,
+    head,
+    tracking,
+    createdAt: String(Date.now()),
+  };
+};
+
+const updateRebasePushMarkerHead = async (git) => {
+  const marker = await getRebasePushMarker(git);
+  if (!marker) {
+    return;
+  }
+  await setLocalConfigValue(git, REBASE_PUSH_CONFIG_KEYS.head, await getCurrentHeadSha(git));
+};
+
 const parseGitErrorText = (error) => {
   const stderr = typeof error?.stderr === 'string' ? error.stderr : '';
   const stdout = typeof error?.stdout === 'string' ? error.stdout : '';
@@ -1197,6 +1323,9 @@ const queueWorktreeBootstrap = (args) => {
     setUpstream,
     upstreamRemote,
     upstreamBranch,
+    createRemoteBranch,
+    remoteName,
+    remoteBranch,
     ensureRemoteName,
     ensureRemoteUrl,
     startCommand,
@@ -1204,7 +1333,7 @@ const queueWorktreeBootstrap = (args) => {
   setTimeout(() => {
     const run = async () => {
       await runGitCommandOrThrow(directory, ['reset', '--hard'], 'Failed to populate worktree');
-      if (setUpstream) {
+      if (setUpstream || createRemoteBranch) {
         await applyUpstreamConfiguration({
           primaryWorktree,
           worktreeDirectory: directory,
@@ -1212,6 +1341,9 @@ const queueWorktreeBootstrap = (args) => {
           setUpstream,
           upstreamRemote,
           upstreamBranch,
+          createRemoteBranch,
+          remoteName,
+          remoteBranch,
           ensureRemoteName,
           ensureRemoteUrl,
         }).catch((error) => {
@@ -1313,11 +1445,14 @@ const applyUpstreamConfiguration = async (args) => {
     setUpstream,
     upstreamRemote,
     upstreamBranch,
+    createRemoteBranch,
+    remoteName,
+    remoteBranch,
     ensureRemoteName,
     ensureRemoteUrl,
   } = args;
 
-  if (!setUpstream) {
+  if (!setUpstream && !createRemoteBranch) {
     return;
   }
 
@@ -1325,9 +1460,29 @@ const applyUpstreamConfiguration = async (args) => {
     await ensureRemoteWithUrl(primaryWorktree, ensureRemoteName, ensureRemoteUrl);
   }
 
-  const upstream = normalizeUpstreamTarget(upstreamRemote, upstreamBranch);
+  const upstream = normalizeUpstreamTarget(remoteName || upstreamRemote, remoteBranch || upstreamBranch || localBranch);
   if (!upstream || !localBranch) {
     return;
+  }
+
+  assertSafeRemoteName(upstream.remote);
+  await assertSafeBranchName(primaryWorktree, upstream.branch);
+  await assertSafeBranchName(worktreeDirectory, localBranch);
+
+  if (createRemoteBranch) {
+    const remoteUrl = ensureRemoteName === upstream.remote ? ensureRemoteUrl : '';
+    const remoteCheck = await checkRemoteBranchExists(primaryWorktree, upstream.remote, upstream.branch, remoteUrl);
+    if (!remoteCheck.success) {
+      throw new Error(`Unable to query remote ${upstream.remote}`);
+    }
+    if (!remoteCheck.found) {
+      await runGitCommandOrThrow(
+        worktreeDirectory,
+        ['push', '--set-upstream', upstream.remote, `${localBranch}:refs/heads/${upstream.branch}`],
+        `Failed to create remote branch ${upstream.full}`
+      );
+      return;
+    }
   }
 
   let fetched = true;
@@ -1713,6 +1868,8 @@ export async function getStatus(directory, options = {}) {
       // ignore
     }
 
+    const rebasePushPending = await getRebasePushMarker(git, status.current).catch(() => null);
+
     return {
       current: status.current,
       tracking,
@@ -1728,6 +1885,7 @@ export async function getStatus(directory, options = {}) {
       diffStats: lightMode ? undefined : diffStats,
       mergeInProgress,
       rebaseInProgress,
+      rebasePushPending,
     };
   } catch (error) {
     if (!isNotGitRepositoryError(error)) {
@@ -2371,6 +2529,47 @@ export async function push(directory, options = {}) {
   }
 }
 
+export async function pushRebasedBranch(directory, options = {}) {
+  const { directoryPath, git } = await createRepositoryGitContext(directory);
+  const status = await git.status();
+  const marker = await getRebasePushMarker(git, status.current).catch(() => null);
+  const remote = String(options.remote || marker?.remote || '').trim();
+  const branch = cleanBranchName(String(options.branch || marker?.branch || '').trim());
+
+  if (!status.current) {
+    throw new Error('Cannot push rebased branch while HEAD is detached');
+  }
+  if (!remote || !branch) {
+    throw new Error('Rebased branch push target is missing');
+  }
+
+  assertSafeRemoteName(remote);
+  await assertSafeBranchName(directoryPath, branch);
+
+  if (!await hasRemote(git, directoryPath, remote)) {
+    throw new Error(`Remote not found: ${remote}`);
+  }
+
+  const useRecordedLease = marker?.remote === remote && marker?.branch === branch && marker?.oldRemoteSha;
+  const lease = useRecordedLease
+    ? `--force-with-lease=refs/heads/${branch}:${marker.oldRemoteSha}`
+    : '--force-with-lease';
+
+  await runGitCommandOrThrow(
+    directoryPath,
+    ['push', lease, remote, `HEAD:refs/heads/${branch}`],
+    `Failed to push rebased branch to ${remote}/${branch}`
+  );
+  await clearRebasePushMarker(git).catch(() => {});
+
+  return {
+    success: true,
+    pushed: [{ local: status.current, remote }],
+    repo: directory,
+    ref: null,
+  };
+}
+
 export async function deleteRemoteBranch(directory, options = {}) {
   const { branch, remote } = options;
   if (!branch) {
@@ -2970,6 +3169,39 @@ export async function validateWorktreeCreate(directory, input = {}) {
       }
     }
 
+    const shouldCreateRemoteBranch = Boolean(input?.createRemoteBranch);
+    if (shouldCreateRemoteBranch) {
+      const targetRemote = String(input?.remoteName || input?.upstreamRemote || inferredUpstream?.remote || '').trim();
+      const targetBranch = cleanBranchName(String(input?.remoteBranch || input?.upstreamBranch || localBranch || '').trim());
+
+      if (mode !== 'new') {
+        errors.push({
+          code: 'remote_branch_create_mode',
+          message: 'createRemoteBranch is only supported for new branches',
+        });
+      }
+      if (!targetRemote || !targetBranch) {
+        errors.push({
+          code: 'remote_branch_target_incomplete',
+          message: 'remoteName and remoteBranch are required when createRemoteBranch is true',
+        });
+      } else {
+        try {
+          assertSafeRemoteName(targetRemote);
+          await assertSafeBranchName(context.primaryWorktree, targetBranch);
+          const remoteExists = await runGitCommand(context.primaryWorktree, ['remote', 'get-url', targetRemote]);
+          if (!remoteExists.success && (!ensureRemoteName || ensureRemoteName !== targetRemote)) {
+            errors.push({ code: 'remote_not_found', message: `Remote not found: ${targetRemote}` });
+          }
+        } catch (error) {
+          errors.push({
+            code: 'invalid_remote_branch_target',
+            message: error instanceof Error ? error.message : 'Invalid remote branch target',
+          });
+        }
+      }
+    }
+
     return {
       ok: errors.length === 0,
       errors,
@@ -3109,8 +3341,11 @@ export async function createWorktree(directory, input = {}) {
   }
 
   const shouldSetUpstream = Boolean(input?.setUpstream);
+  const shouldCreateRemoteBranch = Boolean(input?.createRemoteBranch);
   const upstreamRemote = String(input?.upstreamRemote || inferredUpstream?.remote || '').trim();
   const upstreamBranch = String(input?.upstreamBranch || inferredUpstream?.branch || '').trim();
+  const remoteName = String(input?.remoteName || upstreamRemote || '').trim();
+  const remoteBranch = cleanBranchName(String(input?.remoteBranch || upstreamBranch || localBranch || '').trim());
 
   setWorktreeBootstrapState(candidate.directory, WORKTREE_BOOTSTRAP_PENDING);
 
@@ -3119,9 +3354,12 @@ export async function createWorktree(directory, input = {}) {
     projectID: context.projectID,
     primaryWorktree: context.primaryWorktree,
     localBranch,
-    setUpstream: shouldSetUpstream,
+    setUpstream: shouldSetUpstream || shouldCreateRemoteBranch,
     upstreamRemote,
     upstreamBranch,
+    createRemoteBranch: shouldCreateRemoteBranch,
+    remoteName,
+    remoteBranch,
     ensureRemoteName,
     ensureRemoteUrl,
     startCommand: input?.startCommand,
@@ -3777,7 +4015,13 @@ export async function rebase(directory, options = {}) {
       throw new Error('onto parameter is required for rebase');
     }
 
+    const marker = await captureRebasePushMarker(git).catch(() => null);
+    if (marker) {
+      await setRebasePushMarker(git, marker);
+    }
+
     await git.rebase([onto]);
+    await updateRebasePushMarkerHead(git).catch(() => {});
 
     return {
       success: true,
@@ -3809,6 +4053,7 @@ export async function abortRebase(directory) {
 
   try {
     await git.rebase(['--abort']);
+    await clearRebasePushMarker(git).catch(() => {});
     return { success: true };
   } catch (error) {
     console.error('Failed to abort rebase:', error);
@@ -3870,6 +4115,7 @@ export async function continueRebase(directory) {
   try {
     // Set GIT_EDITOR to prevent editor prompts
     await git.env('GIT_EDITOR', 'true').rebase(['--continue']);
+    await updateRebasePushMarkerHead(git).catch(() => {});
     return { success: true, conflict: false };
   } catch (error) {
     const errorMessage = String(error?.message || error || '').toLowerCase();
@@ -3892,9 +4138,11 @@ export async function continueRebase(directory) {
       // Skip this commit and continue
       try {
         await git.env('GIT_EDITOR', 'true').rebase(['--skip']);
+        await updateRebasePushMarkerHead(git).catch(() => {});
         return { success: true, conflict: false };
       } catch {
         // If skip also fails, the rebase may be complete
+        await updateRebasePushMarkerHead(git).catch(() => {});
         return { success: true, conflict: false };
       }
     }

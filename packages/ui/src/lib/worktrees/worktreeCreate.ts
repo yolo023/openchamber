@@ -102,11 +102,20 @@ export const withWorktreeUpstreamDefaults = async (
     return args;
   }
 
+  const upstreamRemote = args.upstreamRemote || defaults.upstreamRemote;
+  const upstreamBranch = args.upstreamBranch || defaults.upstreamBranch;
+
   return {
     ...args,
-    setUpstream: args.setUpstream ?? defaults.setUpstream,
-    upstreamRemote: args.upstreamRemote || defaults.upstreamRemote,
-    upstreamBranch: args.upstreamBranch || defaults.upstreamBranch,
+    setUpstream: args.createRemoteBranch ? true : (args.setUpstream ?? defaults.setUpstream),
+    upstreamRemote,
+    upstreamBranch,
+    ...(args.createRemoteBranch
+      ? {
+          remoteName: args.remoteName || upstreamRemote,
+          remoteBranch: args.remoteBranch || upstreamBranch || normalizeBranchName(localBranch),
+        }
+      : {}),
   };
 };
 

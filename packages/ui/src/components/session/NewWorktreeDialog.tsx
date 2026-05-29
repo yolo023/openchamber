@@ -75,6 +75,7 @@ interface NewBranchState {
   linkedIssue: GitHubIssue | null;
   linkedPr: GitHubPullRequestSummary | null;
   includePrDiff: boolean;
+  createRemoteBranch: boolean;
 }
 
 // State for Existing Branch mode
@@ -107,6 +108,12 @@ const slugifyWorktreeName = (value: string): string => {
 };
 
 const LAST_SOURCE_BRANCH_KEY = 'oc:lastWorktreeSourceBranch';
+const CREATE_REMOTE_BRANCH_KEY = 'oc:createRemoteBranchForNewWorktree';
+
+const getCreateRemoteBranchPreference = () => {
+  if (typeof window === 'undefined') return false;
+  return window.localStorage.getItem(CREATE_REMOTE_BRANCH_KEY) === 'true';
+};
 
 const sanitizeRemoteName = (value: string): string => {
   const normalized = String(value || '')
@@ -233,6 +240,7 @@ export function NewWorktreeDialog({
     linkedIssue: null,
     linkedPr: null,
     includePrDiff: false,
+    createRemoteBranch: getCreateRemoteBranchPreference(),
   });
   
   const [existingBranchState, setExistingBranchState] = React.useState<ExistingBranchState>({
@@ -694,6 +702,7 @@ export function NewWorktreeDialog({
       linkedIssue: null,
       linkedPr: null,
       includePrDiff: false,
+      createRemoteBranch: getCreateRemoteBranchPreference(),
     });
   }, [open, generateUniqueSlug]);
 
@@ -741,14 +750,19 @@ export function NewWorktreeDialog({
       if (normalizedBranch && normalizedWorktree) {
         const linkedPr = mode === 'new-branch' ? newBranchState.linkedPr : null;
         const prConfig = linkedPr ? resolvePrWorktreeConfig(linkedPr, localBranches, remoteBranches) : null;
-        const result = await validateWorktreeCreate(projectRef, {
+        const validationPayload = {
           mode: mode === 'existing-branch' || prConfig ? 'existing' : 'new',
           branchName: normalizedBranch,
           worktreeName: normalizedWorktree,
           existingBranch: prConfig?.existingBranch ?? (mode === 'existing-branch' ? normalizedBranch : undefined),
+          ...(!prConfig && mode === 'new-branch' && newBranchState.createRemoteBranch ? { createRemoteBranch: true } : {}),
           ...(prConfig?.ensureRemoteName ? { ensureRemoteName: prConfig.ensureRemoteName } : {}),
           ...(prConfig?.ensureRemoteUrl ? { ensureRemoteUrl: prConfig.ensureRemoteUrl } : {}),
-        });
+        } as const;
+        const result = await validateWorktreeCreate(
+          projectRef,
+          await withWorktreeUpstreamDefaults(projectRef.path, validationPayload)
+        );
         
         if (abortController.signal.aborted) return;
         
@@ -787,6 +801,7 @@ export function NewWorktreeDialog({
     mode,
     newBranchState.branchName,
     newBranchState.linkedPr,
+    newBranchState.createRemoteBranch,
     existingBranchState.selectedBranch,
     currentState.worktreeName,
     localBranches,
@@ -883,6 +898,7 @@ export function NewWorktreeDialog({
           worktreeName: normalizedWorktree,
           existingBranch: mode === 'existing-branch' ? normalizedBranch : undefined,
           setupCommands,
+          ...(mode === 'new-branch' && newBranchState.createRemoteBranch ? { createRemoteBranch: true } : {}),
           ...(sourceBranch && mode === 'new-branch' ? { startRef: sourceBranch } : {}),
         };
       })();
@@ -921,6 +937,9 @@ export function NewWorktreeDialog({
       // Save source branch preference (only if not from PR)
       if (newBranchState.sourceBranch && mode === 'new-branch' && !newBranchState.linkedPr) {
         localStorage.setItem(LAST_SOURCE_BRANCH_KEY, newBranchState.sourceBranch);
+      }
+      if (mode === 'new-branch' && !newBranchState.linkedPr) {
+        localStorage.setItem(CREATE_REMOTE_BRANCH_KEY, String(newBranchState.createRemoteBranch));
       }
       
       toast.success(t('session.newWorktree.toast.worktreeCreated'), {
@@ -1380,6 +1399,26 @@ export function NewWorktreeDialog({
                     {t('session.newWorktree.newBranchFromSource', { source: newBranchState.sourceBranch })}
                   </div>
                 )}
+                <label className="flex items-start gap-3 rounded-lg border border-border bg-transparent p-3 text-foreground">
+                  <input
+                    type="checkbox"
+                    checked={newBranchState.createRemoteBranch}
+                    onChange={(event) => {
+                      const checked = event.target.checked;
+                      setNewBranchState((prev) => ({ ...prev, createRemoteBranch: checked }));
+                      setValidation((prev) => ({ ...prev, touched: true }));
+                    }}
+                    className="mt-0.5 size-4 accent-primary"
+                  />
+                  <span className="min-w-0 space-y-1">
+                    <span className="block typography-ui-label font-semibold text-foreground">
+                      {t('session.newWorktree.createRemoteBranch')}
+                    </span>
+                    <span className="block typography-small text-muted-foreground">
+                      {t('session.newWorktree.createRemoteBranchDescription')}
+                    </span>
+                  </span>
+                </label>
                 
                 {/* Mobile Source Branch Picker Overlay */}
                 <MobileOverlayPanel
@@ -1931,6 +1970,26 @@ export function NewWorktreeDialog({
                       {t('session.newWorktree.newBranchFromSource', { source: newBranchState.sourceBranch })}
                     </div>
                   )}
+                  <label className="flex items-start gap-3 rounded-lg border border-border bg-transparent p-3 text-foreground">
+                    <input
+                      type="checkbox"
+                      checked={newBranchState.createRemoteBranch}
+                      onChange={(event) => {
+                        const checked = event.target.checked;
+                        setNewBranchState((prev) => ({ ...prev, createRemoteBranch: checked }));
+                        setValidation((prev) => ({ ...prev, touched: true }));
+                      }}
+                      className="mt-0.5 size-4 accent-primary"
+                    />
+                    <span className="min-w-0 space-y-1">
+                      <span className="block typography-ui-label font-semibold text-foreground">
+                        {t('session.newWorktree.createRemoteBranch')}
+                      </span>
+                      <span className="block typography-small text-muted-foreground">
+                        {t('session.newWorktree.createRemoteBranchDescription')}
+                      </span>
+                    </span>
+                  </label>
                 </div>
               )}
 

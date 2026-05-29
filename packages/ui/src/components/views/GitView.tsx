@@ -24,9 +24,11 @@ import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import { Button } from '@/components/ui/button';
 // (dropdown menu used inside IntegrateCommitsSection)
 import {
   Command,
@@ -63,6 +65,7 @@ import { cn } from '@/lib/utils';
 import { generateCommitMessage as generateSessionCommitMessage, getGitWorktreeBootstrapStatus } from '@/lib/gitApi';
 import { sessionEvents } from '@/lib/sessionEvents';
 import { useI18n } from '@/lib/i18n';
+import type { GitPushResult } from '@/lib/api/types';
 
 type SyncAction = 'fetch' | 'pull' | 'push' | 'sync' | null;
 type CommitAction = 'commit' | 'commitAndPush' | null;
@@ -539,6 +542,7 @@ export const GitView: React.FC = () => {
   const [isGitmojiPickerOpen, setIsGitmojiPickerOpen] = React.useState(false);
   const actionPanelScrollRef = React.useRef<HTMLElement | null>(null);
   const [syncAction, setSyncAction] = React.useState<SyncAction>(null);
+  const [rebasedSyncRemote, setRebasedSyncRemote] = React.useState<GitRemote | null>(null);
   const [isStashesDialogOpen, setIsStashesDialogOpen] = React.useState(false);
   const [commitAction, setCommitAction] = React.useState<CommitAction>(null);
   const [logMaxCountLocal, setLogMaxCountLocal] = React.useState<number>(25);
@@ -1005,7 +1009,7 @@ export const GitView: React.FC = () => {
     };
   }, [changeEntries, currentDirectory, git, prefetchDiffs, stagedChangeEntries, visibleChangePaths]);
 
-  const getPushedRemoteName = (result?: Awaited<ReturnType<typeof git.gitPush>>) => {
+  const getPushedRemoteName = (result?: GitPushResult) => {
     return result?.pushed[0]?.remote
       || status?.tracking?.split('/')[0]
       || effectiveRemotes.find((remote) => remote.name === 'origin')?.name
@@ -1058,6 +1062,15 @@ export const GitView: React.FC = () => {
         await git.gitFetch(currentDirectory, { remote: remote.name });
         const afterFetch = await git.getGitStatus(currentDirectory);
 
+        if (
+          afterFetch.rebasePushPending &&
+          (afterFetch.ahead ?? 0) > 0 &&
+          (afterFetch.behind ?? 0) > 0
+        ) {
+          setRebasedSyncRemote(remote);
+          return;
+        }
+
         if ((afterFetch.behind ?? 0) > 0) {
           if ((afterFetch.files?.length ?? 0) > 0) {
             toast.error(t('gitView.toast.commitOrStashBeforeSync'));
@@ -1101,6 +1114,32 @@ export const GitView: React.FC = () => {
       toast.error(message);
     } finally {
       setSyncAction(null);
+    }
+  };
+
+  const handlePushRebasedBranch = async () => {
+    if (!currentDirectory) return;
+    setSyncAction('push');
+
+    try {
+      const result = await git.pushRebasedBranch(currentDirectory);
+      setRebasedSyncRemote(null);
+      toast.success(t('gitView.rebasePush.toastSuccess', { name: getPushedRemoteName(result) }));
+      await refreshStatusAndBranches(false);
+      await refreshLog();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : t('gitView.rebasePush.toastFailed');
+      toast.error(t('gitView.rebasePush.toastFailed'), { description: message });
+    } finally {
+      setSyncAction(null);
+    }
+  };
+
+  const handlePullAfterRebasedSyncPrompt = () => {
+    const remote = rebasedSyncRemote;
+    setRebasedSyncRemote(null);
+    if (remote) {
+      void handleSyncAction('pull', remote);
     }
   };
 
@@ -2382,6 +2421,34 @@ export const GitView: React.FC = () => {
           />
         )}
 
+      {status?.rebasePushPending && !status?.rebaseInProgress && (
+        <div className="mx-4 mb-3 rounded-lg border border-status-warning-border bg-status-warning-background p-3 text-status-warning-foreground">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+            <div className="min-w-0 space-y-1">
+              <div className="typography-ui-label font-semibold">
+                {t('gitView.rebasePush.title')}
+              </div>
+              <div className="typography-small text-status-warning-foreground/90">
+                {t('gitView.rebasePush.description', {
+                  remote: status.rebasePushPending.remote,
+                  branch: status.rebasePushPending.branch,
+                })}
+              </div>
+            </div>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={handlePushRebasedBranch}
+              disabled={syncAction !== null}
+              className="shrink-0"
+            >
+              {syncAction === 'push' && <Icon name="loader-4" className="h-3.5 w-3.5 animate-spin" />}
+              {t('gitView.rebasePush.action')}
+            </Button>
+          </div>
+        </div>
+      )}
+
       <div className="flex-1 min-h-0 overflow-hidden">
         <div className="h-full min-h-0 flex flex-col">
           <div className={cn('min-w-0 min-h-0 h-full flex flex-col', 'bg-sidebar')}>
@@ -2546,6 +2613,36 @@ export const GitView: React.FC = () => {
           await refreshLog();
         }}
       />
+
+      <Dialog
+        open={!!rebasedSyncRemote}
+        onOpenChange={(open) => {
+          if (!open) {
+            setRebasedSyncRemote(null);
+          }
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>{t('gitView.sync.rebasedDivergence.title')}</DialogTitle>
+            <DialogDescription>
+              {t('gitView.sync.rebasedDivergence.description')}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter className="gap-2 sm:justify-end">
+            <Button variant="ghost" size="sm" onClick={() => setRebasedSyncRemote(null)}>
+              {t('gitView.sync.rebasedDivergence.cancelAction')}
+            </Button>
+            <Button variant="outline" size="sm" onClick={handlePullAfterRebasedSyncPrompt}>
+              {t('gitView.sync.rebasedDivergence.pullAction')}
+            </Button>
+            <Button size="sm" onClick={handlePushRebasedBranch} disabled={syncAction !== null}>
+              {syncAction === 'push' && <Icon name="loader-4" className="h-3.5 w-3.5 animate-spin" />}
+              {t('gitView.sync.rebasedDivergence.pushAction')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={isGitmojiPickerOpen} onOpenChange={setIsGitmojiPickerOpen}>
         <DialogContent className="max-w-md p-0 overflow-hidden">

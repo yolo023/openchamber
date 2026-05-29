@@ -279,6 +279,18 @@ export async function handleStandardGitBridgeMessage(message: BridgeMessageInput
       return { id, type, success: true, data: result };
     }
 
+    case 'api:git/push-rebased': {
+      const { directory, remote, branch } = (payload || {}) as {
+        directory?: string;
+        remote?: string;
+        branch?: string;
+      };
+      const dirError = requireDirectory(id, type, directory);
+      if (dirError) return dirError;
+      const result = await gitService.pushRebasedBranch(directory!, { remote, branch });
+      return { id, type, success: true, data: result };
+    }
+
     case 'api:git/pull': {
       const { directory, remote, branch, rebase } = (payload || {}) as {
         directory?: string;

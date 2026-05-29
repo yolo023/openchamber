@@ -573,6 +573,15 @@ export async function gitPush(
   return gitHttp.gitPush(directory, options);
 }
 
+export async function pushRebasedBranch(
+  directory: string,
+  options: { remote?: string; branch?: string } = {}
+): Promise<import('./api/types').GitPushResult> {
+  const runtime = getRuntimeGit();
+  if (runtime) return runtime.pushRebasedBranch(directory, options);
+  return gitHttp.pushRebasedBranch(directory, options);
+}
+
 export async function gitPull(
   directory: string,
   options: import('./api/types').GitPullOptions = {}

@@ -353,6 +353,15 @@ export interface GitRebaseInProgress {
   onto: string;
 }
 
+export interface GitRebasePushPending {
+  remote: string;
+  branch: string;
+  oldRemoteSha?: string | null;
+  head?: string | null;
+  tracking?: string | null;
+  createdAt?: string | null;
+}
+
 export interface GitStatusResult {
   current: string;
   tracking: string | null;
@@ -365,6 +374,8 @@ export interface GitStatusResult {
   mergeInProgress?: GitMergeInProgress | null;
   /** Present when a rebase is in progress */
   rebaseInProgress?: GitRebaseInProgress | null;
+  /** Present after a successful/conflicted rebase until safe force-with-lease push completes */
+  rebasePushPending?: GitRebasePushPending | null;
 }
 
 type GitStatusOptions = {
@@ -450,6 +461,7 @@ export async function getGitStatus(directory: string, options?: GitStatusOptions
 
   // Check for in-progress operations
   const inProgressState = await checkInProgressOperations(directory);
+  const rebasePushPending = await getRebasePushMarker(directory, head?.name || '').catch(() => null);
 
   return {
     current: head?.name || '',
@@ -458,6 +470,7 @@ export async function getGitStatus(directory: string, options?: GitStatusOptions
     behind: head?.behind || 0,
     files,
     isClean: files.length === 0,
+    rebasePushPending,
     ...inProgressState,
   };
 }
@@ -577,6 +590,7 @@ async function getGitStatusRaw(directory: string): Promise<GitStatusResult> {
 
   // Check for in-progress operations
   const inProgressState = await checkInProgressOperations(directory);
+  const rebasePushPending = await getRebasePushMarker(directory, current).catch(() => null);
 
   return {
     current,
@@ -585,6 +599,7 @@ async function getGitStatusRaw(directory: string): Promise<GitStatusResult> {
     behind,
     files,
     isClean: files.length === 0,
+    rebasePushPending,
     ...inProgressState,
   };
 }
@@ -850,6 +865,9 @@ export interface CreateGitWorktreePayload {
   upstreamBranch?: string;
   ensureRemoteName?: string;
   ensureRemoteUrl?: string;
+  createRemoteBranch?: boolean;
+  remoteName?: string;
+  remoteBranch?: string;
 }
 
 export interface RemoveGitWorktreePayload {
@@ -1057,6 +1075,125 @@ const runGitCommandOrThrow = async (cwd: string, args: string[], fallbackMessage
     throw new Error(result.message || fallbackMessage || 'Git command failed');
   }
   return result;
+};
+
+const REBASE_PUSH_CONFIG_KEYS = {
+  remote: 'openchamber.rebasePush.remote',
+  branch: 'openchamber.rebasePush.branch',
+  oldRemoteSha: 'openchamber.rebasePush.oldRemoteSha',
+  head: 'openchamber.rebasePush.head',
+  tracking: 'openchamber.rebasePush.tracking',
+  createdAt: 'openchamber.rebasePush.createdAt',
+} as const;
+
+const isSafeRemoteName = (value: string | undefined) => /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(String(value || '').trim());
+
+const assertSafeRemoteName = (remote: string) => {
+  if (!isSafeRemoteName(remote)) {
+    throw new Error(`Invalid remote name: ${remote || '(empty)'}`);
+  }
+};
+
+const assertSafeBranchName = async (cwd: string, branch: string) => {
+  const branchName = cleanBranchName(String(branch || '').trim());
+  if (!branchName || branchName.startsWith('-')) {
+    throw new Error(`Invalid branch name: ${branch || '(empty)'}`);
+  }
+  const result = await runGitCommand(cwd, ['check-ref-format', '--branch', branchName]);
+  if (!result.success) {
+    throw new Error(`Invalid branch name: ${branchName}`);
+  }
+  return branchName;
+};
+
+const parseTrackingTarget = (tracking: string | null | undefined) => {
+  const value = String(tracking || '').trim();
+  const separator = value.indexOf('/');
+  if (separator <= 0 || separator === value.length - 1) {
+    return null;
+  }
+  return { remote: value.slice(0, separator), branch: value.slice(separator + 1) };
+};
+
+const getLocalConfigValue = async (cwd: string, key: string) => {
+  const result = await runGitCommand(cwd, ['config', '--local', '--get', key]);
+  return result.success ? String(result.stdout || '').trim() : '';
+};
+
+const setLocalConfigValue = async (cwd: string, key: string, value: string) => {
+  await runGitCommandOrThrow(cwd, ['config', '--local', key, value], `Failed to set ${key}`);
+};
+
+const getCurrentHeadSha = async (cwd: string) => {
+  const result = await runGitCommand(cwd, ['rev-parse', 'HEAD']);
+  return result.success ? String(result.stdout || '').trim() : '';
+};
+
+const getRemoteHeadSha = async (cwd: string, remote: string, branch: string) => {
+  const result = await runGitCommand(cwd, ['rev-parse', '--verify', `refs/remotes/${remote}/${branch}`]);
+  return result.success ? String(result.stdout || '').trim() : '';
+};
+
+const getRebasePushMarker = async (cwd: string, currentBranch = ''): Promise<GitRebasePushPending | null> => {
+  const [remote, branch, oldRemoteSha, head, tracking, createdAt] = await Promise.all([
+    getLocalConfigValue(cwd, REBASE_PUSH_CONFIG_KEYS.remote),
+    getLocalConfigValue(cwd, REBASE_PUSH_CONFIG_KEYS.branch),
+    getLocalConfigValue(cwd, REBASE_PUSH_CONFIG_KEYS.oldRemoteSha),
+    getLocalConfigValue(cwd, REBASE_PUSH_CONFIG_KEYS.head),
+    getLocalConfigValue(cwd, REBASE_PUSH_CONFIG_KEYS.tracking),
+    getLocalConfigValue(cwd, REBASE_PUSH_CONFIG_KEYS.createdAt),
+  ]);
+  if (!remote || !branch) {
+    return null;
+  }
+  if (currentBranch && branch !== currentBranch) {
+    return null;
+  }
+  return {
+    remote,
+    branch,
+    oldRemoteSha: oldRemoteSha || null,
+    head: head || null,
+    tracking: tracking || `${remote}/${branch}`,
+    createdAt: createdAt || null,
+  };
+};
+
+const clearRebasePushMarker = async (cwd: string) => {
+  await Promise.all(Object.values(REBASE_PUSH_CONFIG_KEYS).map((key) => runGitCommand(cwd, ['config', '--local', '--unset', key]).catch(() => undefined)));
+};
+
+const setRebasePushMarker = async (cwd: string, marker: GitRebasePushPending) => {
+  await setLocalConfigValue(cwd, REBASE_PUSH_CONFIG_KEYS.remote, marker.remote);
+  await setLocalConfigValue(cwd, REBASE_PUSH_CONFIG_KEYS.branch, marker.branch);
+  await setLocalConfigValue(cwd, REBASE_PUSH_CONFIG_KEYS.oldRemoteSha, marker.oldRemoteSha || '');
+  await setLocalConfigValue(cwd, REBASE_PUSH_CONFIG_KEYS.head, marker.head || '');
+  await setLocalConfigValue(cwd, REBASE_PUSH_CONFIG_KEYS.tracking, marker.tracking || `${marker.remote}/${marker.branch}`);
+  await setLocalConfigValue(cwd, REBASE_PUSH_CONFIG_KEYS.createdAt, marker.createdAt || String(Date.now()));
+};
+
+const captureRebasePushMarker = async (cwd: string): Promise<GitRebasePushPending | null> => {
+  const status = await getGitStatusRaw(cwd).catch(() => null);
+  const parsed = parseTrackingTarget(status?.tracking);
+  if (!status?.current || !parsed) {
+    return null;
+  }
+  return {
+    remote: parsed.remote,
+    branch: parsed.branch,
+    oldRemoteSha: await getRemoteHeadSha(cwd, parsed.remote, parsed.branch),
+    head: await getCurrentHeadSha(cwd),
+    tracking: status.tracking,
+    createdAt: String(Date.now()),
+  };
+};
+
+const updateRebasePushMarkerHead = async (cwd: string) => {
+  const marker = await getRebasePushMarker(cwd);
+  if (!marker) {
+    return;
+  }
+  await setLocalConfigValue(cwd, REBASE_PUSH_CONFIG_KEYS.head, await getCurrentHeadSha(cwd));
 };
 
 const ensureOpenCodeProjectId = async (primaryWorktree: string): Promise<string> => {
@@ -1387,6 +1524,9 @@ const queueWorktreeBootstrap = (args: {
   setUpstream: boolean;
   upstreamRemote: string;
   upstreamBranch: string;
+  createRemoteBranch?: boolean;
+  remoteName?: string;
+  remoteBranch?: string;
   ensureRemoteName: string;
   ensureRemoteUrl: string;
   startCommand: string | undefined;
@@ -1399,6 +1539,9 @@ const queueWorktreeBootstrap = (args: {
     setUpstream,
     upstreamRemote,
     upstreamBranch,
+    createRemoteBranch,
+    remoteName,
+    remoteBranch,
     ensureRemoteName,
     ensureRemoteUrl,
     startCommand,
@@ -1406,7 +1549,7 @@ const queueWorktreeBootstrap = (args: {
   setTimeout(() => {
     const run = async () => {
       await runGitCommandOrThrow(directory, ['reset', '--hard'], 'Failed to populate worktree');
-      if (setUpstream) {
+      if (setUpstream || createRemoteBranch) {
         await applyUpstreamConfiguration({
           primaryWorktree,
           worktreeDirectory: directory,
@@ -1414,6 +1557,9 @@ const queueWorktreeBootstrap = (args: {
           setUpstream,
           upstreamRemote,
           upstreamBranch,
+          createRemoteBranch,
+          remoteName,
+          remoteBranch,
           ensureRemoteName,
           ensureRemoteUrl,
         }).catch((error) => {
@@ -1496,6 +1642,9 @@ const applyUpstreamConfiguration = async (args: {
   setUpstream: boolean;
   upstreamRemote?: string;
   upstreamBranch?: string;
+  createRemoteBranch?: boolean;
+  remoteName?: string;
+  remoteBranch?: string;
   ensureRemoteName?: string;
   ensureRemoteUrl?: string;
 }) => {
@@ -1506,11 +1655,14 @@ const applyUpstreamConfiguration = async (args: {
     setUpstream,
     upstreamRemote,
     upstreamBranch,
+    createRemoteBranch,
+    remoteName,
+    remoteBranch,
     ensureRemoteName,
     ensureRemoteUrl,
   } = args;
 
-  if (!setUpstream) {
+  if (!setUpstream && !createRemoteBranch) {
     return;
   }
 
@@ -1518,9 +1670,29 @@ const applyUpstreamConfiguration = async (args: {
     await ensureRemoteWithUrl(primaryWorktree, ensureRemoteName, ensureRemoteUrl);
   }
 
-  const upstream = normalizeUpstreamTarget(upstreamRemote, upstreamBranch);
+  const upstream = normalizeUpstreamTarget(remoteName || upstreamRemote, remoteBranch || upstreamBranch || localBranch);
   if (!upstream || !localBranch) {
     return;
+  }
+
+  assertSafeRemoteName(upstream.remote);
+  await assertSafeBranchName(primaryWorktree, upstream.branch);
+  await assertSafeBranchName(worktreeDirectory, localBranch);
+
+  if (createRemoteBranch) {
+    const remoteUrl = ensureRemoteName === upstream.remote ? ensureRemoteUrl : '';
+    const remoteCheck = await checkRemoteBranchExists(primaryWorktree, upstream.remote, upstream.branch, remoteUrl);
+    if (!remoteCheck.success) {
+      throw new Error(`Unable to query remote ${upstream.remote}`);
+    }
+    if (!remoteCheck.found) {
+      await runGitCommandOrThrow(
+        worktreeDirectory,
+        ['push', '--set-upstream', upstream.remote, `${localBranch}:refs/heads/${upstream.branch}`],
+        `Failed to create remote branch ${upstream.full}`
+      );
+      return;
+    }
   }
 
   let fetched = true;
@@ -1684,6 +1856,33 @@ export async function validateWorktreeCreate(directory: string, input: CreateGit
       }
     }
 
+    const shouldCreateRemoteBranch = Boolean(input?.createRemoteBranch);
+    if (shouldCreateRemoteBranch) {
+      const targetRemote = String(input?.remoteName || input?.upstreamRemote || inferredUpstream?.remote || '').trim();
+      const targetBranch = cleanBranchName(String(input?.remoteBranch || input?.upstreamBranch || localBranch || '').trim());
+
+      if (mode !== 'new') {
+        errors.push({ code: 'remote_branch_create_mode', message: 'createRemoteBranch is only supported for new branches' });
+      }
+      if (!targetRemote || !targetBranch) {
+        errors.push({ code: 'remote_branch_target_incomplete', message: 'remoteName and remoteBranch are required when createRemoteBranch is true' });
+      } else {
+        try {
+          assertSafeRemoteName(targetRemote);
+          await assertSafeBranchName(context.primaryWorktree, targetBranch);
+          const remoteExists = await runGitCommand(context.primaryWorktree, ['remote', 'get-url', targetRemote]);
+          if (!remoteExists.success && (!ensureRemoteName || ensureRemoteName !== targetRemote)) {
+            errors.push({ code: 'remote_not_found', message: `Remote not found: ${targetRemote}` });
+          }
+        } catch (error) {
+          errors.push({
+            code: 'invalid_remote_branch_target',
+            message: error instanceof Error ? error.message : 'Invalid remote branch target',
+          });
+        }
+      }
+    }
+
     return {
       ok: errors.length === 0,
       errors,
@@ -1824,8 +2023,11 @@ export async function createWorktree(directory: string, input: CreateGitWorktree
   }
 
   const shouldSetUpstream = Boolean(input?.setUpstream);
+  const shouldCreateRemoteBranch = Boolean(input?.createRemoteBranch);
   const upstreamRemote = String(input?.upstreamRemote || inferredUpstream?.remote || '').trim();
   const upstreamBranch = String(input?.upstreamBranch || inferredUpstream?.branch || '').trim();
+  const remoteName = String(input?.remoteName || upstreamRemote || '').trim();
+  const remoteBranch = cleanBranchName(String(input?.remoteBranch || upstreamBranch || localBranch || '').trim());
 
   setWorktreeBootstrapState(candidate.directory, WORKTREE_BOOTSTRAP_PENDING);
 
@@ -1834,9 +2036,12 @@ export async function createWorktree(directory: string, input: CreateGitWorktree
     projectID: context.projectID,
     primaryWorktree: context.primaryWorktree,
     localBranch,
-    setUpstream: shouldSetUpstream,
+    setUpstream: shouldSetUpstream || shouldCreateRemoteBranch,
     upstreamRemote,
     upstreamBranch,
+    createRemoteBranch: shouldCreateRemoteBranch,
+    remoteName,
+    remoteBranch,
     ensureRemoteName,
     ensureRemoteUrl,
     startCommand: input?.startCommand,
@@ -2524,6 +2729,48 @@ export async function gitPush(
   }
 }
 
+export async function pushRebasedBranch(
+  directory: string,
+  options?: { remote?: string; branch?: string }
+): Promise<{ success: boolean; pushed: Array<{ local: string; remote: string }>; repo: string; ref: null }> {
+  const status = await getGitStatusRaw(directory);
+  const marker = await getRebasePushMarker(directory, status.current).catch(() => null);
+  const remote = String(options?.remote || marker?.remote || '').trim();
+  const branch = cleanBranchName(String(options?.branch || marker?.branch || '').trim());
+
+  if (!status.current) {
+    throw new Error('Cannot push rebased branch while HEAD is detached');
+  }
+  if (!remote || !branch) {
+    throw new Error('Rebased branch push target is missing');
+  }
+
+  assertSafeRemoteName(remote);
+  await assertSafeBranchName(directory, branch);
+  const remoteExists = await runGitCommand(directory, ['remote', 'get-url', remote]);
+  if (!remoteExists.success) {
+    throw new Error(`Remote not found: ${remote}`);
+  }
+
+  const useRecordedLease = marker?.remote === remote && marker?.branch === branch && marker?.oldRemoteSha;
+  const lease = useRecordedLease
+    ? `--force-with-lease=refs/heads/${branch}:${marker.oldRemoteSha}`
+    : '--force-with-lease';
+  await runGitCommandOrThrow(
+    directory,
+    ['push', lease, remote, `HEAD:refs/heads/${branch}`],
+    `Failed to push rebased branch to ${remote}/${branch}`
+  );
+  await clearRebasePushMarker(directory).catch(() => undefined);
+
+  return {
+    success: true,
+    pushed: [{ local: status.current, remote }],
+    repo: directory,
+    ref: null,
+  };
+}
+
 /**
  * Pull from remote
  */
@@ -3161,9 +3408,15 @@ export async function rebase(
   directory: string,
   options: { onto: string }
 ): Promise<GitRebaseResult> {
+  const marker = await captureRebasePushMarker(directory).catch(() => null);
+  if (marker) {
+    await setRebasePushMarker(directory, marker);
+  }
+
   const result = await execGit(['rebase', options.onto], directory);
 
   if (result.exitCode === 0) {
+    await updateRebasePushMarkerHead(directory).catch(() => undefined);
     return { success: true, conflict: false };
   }
 
@@ -3191,6 +3444,9 @@ export async function rebase(
  */
 export async function abortRebase(directory: string): Promise<{ success: boolean }> {
   const result = await execGit(['rebase', '--abort'], directory);
+  if (result.exitCode === 0) {
+    await clearRebasePushMarker(directory).catch(() => undefined);
+  }
   return { success: result.exitCode === 0 };
 }
 
@@ -3241,6 +3497,7 @@ export async function continueRebase(directory: string): Promise<{ success: bool
   const result = await execGit(['rebase', '--continue'], directory);
 
   if (result.exitCode === 0) {
+    await updateRebasePushMarkerHead(directory).catch(() => undefined);
     return { success: true, conflict: false };
   }
 

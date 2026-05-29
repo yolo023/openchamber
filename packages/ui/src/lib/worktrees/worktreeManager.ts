@@ -112,6 +112,9 @@ const toCreatePayload = (args: {
   setUpstream?: boolean;
   upstreamRemote?: string;
   upstreamBranch?: string;
+  createRemoteBranch?: boolean;
+  remoteName?: string;
+  remoteBranch?: string;
   ensureRemoteName?: string;
   ensureRemoteUrl?: string;
 }, projectDirectory: string): CreateGitWorktreePayload => {
@@ -142,6 +145,9 @@ const toCreatePayload = (args: {
     ...(args.setUpstream ? { setUpstream: true } : {}),
     ...(args.upstreamRemote ? { upstreamRemote: args.upstreamRemote } : {}),
     ...(args.upstreamBranch ? { upstreamBranch: args.upstreamBranch } : {}),
+    ...(args.createRemoteBranch ? { createRemoteBranch: true } : {}),
+    ...(args.remoteName ? { remoteName: args.remoteName } : {}),
+    ...(args.remoteBranch ? { remoteBranch: normalizeBranchName(args.remoteBranch) } : {}),
     ...(args.ensureRemoteName ? { ensureRemoteName: args.ensureRemoteName } : {}),
     ...(args.ensureRemoteUrl ? { ensureRemoteUrl: args.ensureRemoteUrl } : {}),
   };
@@ -222,6 +228,9 @@ export type CreateWorktreeArgs = {
   setUpstream?: boolean;
   upstreamRemote?: string;
   upstreamBranch?: string;
+  createRemoteBranch?: boolean;
+  remoteName?: string;
+  remoteBranch?: string;
   ensureRemoteName?: string;
   ensureRemoteUrl?: string;
 };

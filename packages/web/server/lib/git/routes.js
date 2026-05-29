@@ -380,6 +380,22 @@ export function registerGitRoutes(app) {
     }
   });
 
+  app.post('/api/git/push-rebased', async (req, res) => {
+    const { pushRebasedBranch } = await getGitLibraries();
+    try {
+      const directory = req.query.directory;
+      if (!directory) {
+        return res.status(400).json({ error: 'directory parameter is required' });
+      }
+
+      const result = await pushRebasedBranch(directory, req.body);
+      res.json(result);
+    } catch (error) {
+      console.error('Failed to push rebased branch:', error);
+      res.status(500).json({ error: error.message || 'Failed to push rebased branch' });
+    }
+  });
+
   app.get('/api/git/stashes', async (req, res) => {
     const { listStashes } = await getGitLibraries();
     try {

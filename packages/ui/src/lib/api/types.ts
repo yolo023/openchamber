@@ -140,6 +140,17 @@ export interface GitStatus {
   rebaseInProgress?: GitRebaseInProgress | null;
   /** Phase 1: reason for attention-required state */
   attentionReason?: 'merge' | 'rebase' | 'cherry-pick' | 'revert' | 'bisect' | null;
+  /** Present after a rebase until the rewritten branch is pushed safely. */
+  rebasePushPending?: GitRebasePushPending | null;
+}
+
+export interface GitRebasePushPending {
+  remote: string;
+  branch: string;
+  oldRemoteSha?: string | null;
+  head?: string | null;
+  tracking?: string | null;
+  createdAt?: string | null;
 }
 
 export interface GitDiffResponse {
@@ -394,6 +405,10 @@ export interface CreateGitWorktreePayload {
   setUpstream?: boolean;
   upstreamRemote?: string;
   upstreamBranch?: string;
+  /** Create the remote branch if it does not exist, then set upstream. */
+  createRemoteBranch?: boolean;
+  remoteName?: string;
+  remoteBranch?: string;
   /** Optional remote provisioning (used for fork PR workflows). */
   ensureRemoteName?: string;
   ensureRemoteUrl?: string;
@@ -486,6 +501,7 @@ export interface GitAPI {
   deleteGitWorktree?(directory: string, payload: RemoveGitWorktreePayload): Promise<{ success: boolean }>;
   createGitCommit(directory: string, message: string, options?: CreateGitCommitOptions): Promise<GitCommitResult>;
   gitPush(directory: string, options?: { remote?: string; branch?: string; options?: string[] | Record<string, unknown> }): Promise<GitPushResult>;
+  pushRebasedBranch(directory: string, options?: { remote?: string; branch?: string }): Promise<GitPushResult>;
   gitPull(directory: string, options?: GitPullOptions): Promise<GitPullResult>;
   gitFetch(directory: string, options?: { remote?: string; branch?: string }): Promise<{ success: boolean }>;
   listGitStashes(directory: string): Promise<{ stashes: GitStashEntry[] }>;

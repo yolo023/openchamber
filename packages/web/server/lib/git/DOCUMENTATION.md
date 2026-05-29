@@ -44,8 +44,8 @@ The following functions are exported and used by the web server:
 
 ### Worktree Operations
 - `getWorktrees(directory)`: List all git worktrees for a repository.
-- `validateWorktreeCreate(directory, input)`: Validate worktree creation parameters (mode, branchName, startRef, upstream config).
-- `createWorktree(directory, input)`: Create a new worktree (supports 'new' and 'existing' modes, upstream setup).
+- `validateWorktreeCreate(directory, input)`: Validate worktree creation parameters (mode, branchName, startRef, upstream config, optional remote branch creation).
+- `createWorktree(directory, input)`: Create a new worktree (supports 'new' and 'existing' modes, upstream setup, optional remote branch creation for new branches).
 - `removeWorktree(directory, input)`: Remove a worktree (optionally delete local branch).
 - `isLinkedWorktree(directory)`: Check if directory is a linked worktree (not primary).
 
@@ -53,6 +53,7 @@ The following functions are exported and used by the web server:
 - `commit(directory, message, options)`: Create a commit from the current index. `options.stageFiles` may be provided with `options.files` by older callers to stage only selected unstaged rows before committing, but the shared Git panel now stages/unstages explicitly before commit.
 - `pull(directory, options)`: Pull changes from remote.
 - `push(directory, options)`: Push changes to remote (auto-sets upstream if needed).
+- `pushRebasedBranch(directory, options)`: Safely update a rebased branch on its remote using `--force-with-lease`; never uses naked `--force`.
 - `fetch(directory, options)`: Fetch changes from remote.
 - `removeRemote(directory, options)`: Remove a configured remote (except `origin`).
 - `deleteRemoteBranch(directory, options)`: Delete a remote branch.
@@ -63,7 +64,7 @@ The following functions are exported and used by the web server:
 - `getCommitFileDiff(directory, hash, filePath, isBinary)`: Get before/after content for a specific file in a commit. Returns `{ original, modified, isBinary }`. Runs `git show <hash>^:<path>` and `git show <hash>:<path>` in parallel; returns empty strings on failure (added/deleted/root-commit edge cases).
 
 ### Merge and Rebase Operations
-- `rebase(directory, options)`: Start a rebase onto a target branch.
+- `rebase(directory, options)`: Start a rebase onto a target branch and record the upstream remote SHA so the rebased branch can be pushed safely with `--force-with-lease`.
 - `abortRebase(directory)`: Abort an in-progress rebase.
 - `continueRebase(directory)`: Continue a rebase after conflict resolution.
 - `merge(directory, options)`: Merge a branch into current branch.
@@ -107,6 +108,7 @@ The following functions are internal helpers used by exported functions:
 - `diffStats`: Object mapping file paths to `{ insertions, deletions }`.
 - `mergeInProgress`: Object with `{ head, message }` if merge in progress.
 - `rebaseInProgress`: Object with `{ headName, onto }` if rebase in progress.
+- `rebasePushPending`: Object with `{ remote, branch, oldRemoteSha, head, tracking, createdAt }` when the current branch was recently rebased and should be updated remotely via `pushRebasedBranch`.
 
 ### Staged and unstaged change handling
 - `status.files` exposes both `index` and `working_dir` codes. Shared UI uses these as separate scopes: staged rows are derived from non-empty `index` statuses, while unstaged rows are derived from `working_dir` statuses and untracked files.
@@ -118,6 +120,13 @@ The following functions are internal helpers used by exported functions:
 - `name`: Worktree name.
 - `branch`: Local branch name.
 - `path`: Absolute path to worktree directory.
+
+### Worktree Remote Branch Creation
+- `createWorktree` accepts `createRemoteBranch`, `remoteName`, and `remoteBranch` for new-branch worktrees.
+- When enabled, the service checks `git ls-remote --heads <remote> refs/heads/<branch>` first.
+- If the remote branch exists, it is not overwritten; the local branch is only configured to track it.
+- If the remote branch is missing, the service runs `git push --set-upstream <remote> <localBranch>:refs/heads/<remoteBranch>` from the new worktree.
+- Remote names and branch names are validated before invoking Git commands.
 
 ### Log Response
 - `all`: Array of commit objects with hash, date, message, author info, stats.

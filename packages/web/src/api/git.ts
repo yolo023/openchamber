@@ -32,6 +32,7 @@ export const createWebGitAPI = (): GitAPI => ({
     return gitApiHttp.createGitCommit(directory, message, options);
   },
   gitPush: gitApiHttp.gitPush,
+  pushRebasedBranch: gitApiHttp.pushRebasedBranch,
   gitPull: gitApiHttp.gitPull,
   gitFetch: gitApiHttp.gitFetch,
   listGitStashes: gitApiHttp.listGitStashes,
